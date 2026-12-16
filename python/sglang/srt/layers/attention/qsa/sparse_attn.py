@@ -10,6 +10,10 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers.attention.qsa.qsa_union_wgmma import (
+    try_sparse_gqa_union_paged_prefill,
+    try_sparse_gqa_union_prefill,
+)
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -129,7 +133,31 @@ def _sparse_gqa_prefill(
     )
 
 
-def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, scale):
+def sparse_gqa_fwd_interface_triton(
+    q,
+    k,
+    v,
+    max_seqlen_k,
+    indices,
+    cu_seqlens,
+    scale,
+    *,
+    block_compress_ratio: Optional[int] = None,
+    is_causal: bool = True,
+):
+    union_out = try_sparse_gqa_union_prefill(
+        q,
+        k,
+        v,
+        max_seqlen_k,
+        indices,
+        cu_seqlens,
+        scale,
+        block_compress_ratio=block_compress_ratio,
+        is_causal=is_causal,
+    )
+    if union_out is not None:
+        return union_out
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -792,7 +820,18 @@ def _resolve_prefill_slots(
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q,
+    k_cache,
+    v_cache,
+    slot_table,
+    indices,
+    cu_q,
+    kv_lens,
+    scale,
+    *,
+    max_q,
+    block_compress_ratio: Optional[int] = None,
+    is_causal: bool = True,
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -816,6 +855,21 @@ def sparse_gqa_paged_prefill_triton(
     out = torch.empty_like(q)
     if total_q == 0 or num_entries == 0:
         return out
+    union_out = try_sparse_gqa_union_paged_prefill(
+        q,
+        k_cache,
+        v_cache,
+        slot_table,
+        indices,
+        cu_q,
+        kv_lens,
+        scale,
+        max_q=max_q,
+        block_compress_ratio=block_compress_ratio,
+        is_causal=is_causal,
+    )
+    if union_out is not None:
+        return union_out
     indices = indices[:total_q]
     topk = indices.shape[-1]
     assert indices.ndim == 2 and indices.stride(-1) == 1

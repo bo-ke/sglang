@@ -37,6 +37,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.qsa_union_wgmma import warmup_qsa_union_wgmma
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
@@ -486,6 +487,30 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
+        self._maybe_warmup_union_wgmma(model_config)
+
+    def _maybe_warmup_union_wgmma(self, model_config) -> None:
+        if (
+            self.runner is None
+            or self.device is None
+            or self.qsa_profile is None
+            or self.compress_ratio != 4
+            or model_config is None
+        ):
+            return
+        try:
+            tp_size = max(1, int(getattr(self.runner, "tp_size", 1)))
+            num_kv_heads = int(model_config.get_num_kv_heads(tp_size))
+            num_q_heads = int(model_config.num_attention_heads) // tp_size
+            head_dim = int(getattr(model_config, "head_dim", 256))
+            warmup_qsa_union_wgmma(
+                self.device,
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -1897,6 +1922,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         fp4_kv = self._fp4_kv(layer.layer_id)
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
+        union_compress_ratio = (
+            self.compress_ratio
+            if self.qsa_profile is not None and not self._uses_block_indices(topk_indices)
+            else None
+        )
         if not any(prefix_lens) and fp4_kv is None:
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
@@ -1906,6 +1936,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 cu_seqlens_q,
                 layer.scaling,
+                block_compress_ratio=union_compress_ratio,
+                is_causal=True,
             )
             return self._pad_extend_output(output, num_output_rows)
 
@@ -1949,6 +1981,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lens_tensor,
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
+                block_compress_ratio=union_compress_ratio,
+                is_causal=True,
             )
             return self._pad_extend_output(output, num_output_rows)
 
@@ -2079,6 +2113,13 @@ class QwenSparseAttnBackend(AttentionBackend):
                 meta.kv_len_combined_tensor,
                 layer.scaling,
                 max_q=meta.max_seqlen_q_combined,
+                block_compress_ratio=(
+                    self.compress_ratio
+                    if self.qsa_profile is not None
+                    and not self._uses_block_indices(indices)
+                    else None
+                ),
+                is_causal=True,
             )
             if pending is not None:
                 # Keep the prefetched K/V alive through the cache write above.
